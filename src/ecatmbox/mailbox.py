@@ -10,9 +10,9 @@ import re
 from dataclasses import dataclass, field
 
 COMMANDS = ("init", "segment", "abort")
-INDEX = re.compile(r"[0-9A-Fa-f]{4}\Z")
+INDEX = re.compile(r"[0-9A-F]{4}\Z")
 SUBINDEX = re.compile(r"[0-9A-F]{2}\Z")
-PAYLOAD = re.compile(r"[0-9a-fA-F]*\Z")
+PAYLOAD = re.compile(r"[0-9a-f]*\Z")
 DECIMAL = re.compile(r"(0|[1-9][0-9]*)\Z")
 DIRECTIONS = ("read", "write")
 
@@ -56,7 +56,7 @@ class Pending:
 @dataclass
 class Mailbox:
     pending: dict = field(default_factory=dict)
-    last_counter: object = None
+    last_counter: dict = field(default_factory=dict)
     accepted: int = 0
     rejected: int = 0
     completed: int = 0
@@ -201,13 +201,16 @@ def submit(state, datagram, policy):
         raise MailboxError("submit needs a policy")
     if datagram.channel != 0:
         return _reject(state, datagram, "slave responses are not requests")
+    last = state.last_counter.get(datagram.channel)
+    if last is not None and datagram.counter == last:
+        return _reject(state, datagram, "counter repeats the last accepted one")
     key = (datagram.index, datagram.subindex)
     if datagram.command == "init":
         if datagram.payload:
             direction = "write"
             if datagram.size != len(datagram.payload):
                 return _reject(state, datagram, "expedited size does not match the payload")
-            if datagram.size >= 4:
+            if datagram.size > 4:
                 return _reject(state, datagram, "sizes above four need a segmented transfer")
         elif datagram.size == 0:
             direction = "read"
@@ -215,32 +218,34 @@ def submit(state, datagram, policy):
             direction = "write"
         else:
             return _reject(state, datagram, "sizes one to four need expedited data")
-        if direction == "read" and not _allowed(policy, datagram.index, datagram.subindex, direction):
+        if not _allowed(policy, datagram.index, datagram.subindex, direction):
             return _reject(state, datagram, "object access is not permitted")
         if datagram.payload or direction == "read":
-            state.last_counter = datagram.counter
+            state.last_counter[datagram.channel] = datagram.counter
             state.completed += 1
             return _accept(state, datagram, "transfer completed")
         if datagram.size > policy.max_transfer:
             return _reject(state, datagram, "transfer exceeds the policy limit")
+        if key in state.pending:
+            return _reject(state, datagram, "a transfer is already in progress")
         state.pending[key] = Pending(
             total=datagram.size, received=0, next_toggle=1
         )
-        state.last_counter = datagram.counter
+        state.last_counter[datagram.channel] = datagram.counter
         return _accept(state, datagram, "segmented transfer started")
     if datagram.command == "segment":
         pending = state.pending.get(key)
         if pending is None:
             return _reject(state, datagram, "no transfer is in progress")
-        if datagram.toggle not in (0, 1):
+        if datagram.toggle != pending.next_toggle:
             return _reject(state, datagram, "segment toggle is out of sequence")
         if not datagram.payload:
             return _reject(state, datagram, "a segment carries data")
-        if pending.received + len(datagram.payload) > 2048:
+        if pending.received + len(datagram.payload) > pending.total:
             return _reject(state, datagram, "segment overruns the declared size")
         pending.received += len(datagram.payload)
         pending.next_toggle ^= 1
-        state.last_counter = datagram.counter
+        state.last_counter[datagram.channel] = datagram.counter
         if pending.received == pending.total:
             del state.pending[key]
             state.completed += 1
@@ -249,8 +254,9 @@ def submit(state, datagram, policy):
     pending = state.pending.get(key)
     if pending is None:
         return _reject(state, datagram, "no transfer is in progress")
+    del state.pending[key]
     state.aborted += 1
-    state.last_counter = datagram.counter
+    state.last_counter[datagram.channel] = datagram.counter
     return _accept(state, datagram, "transfer aborted")
 
 
@@ -277,7 +283,7 @@ def encode_summary(report):
         report.accepted,
         report.rejected,
         report.completed,
-        report.rejected,
+        report.aborted,
         report.pending,
     )
 
